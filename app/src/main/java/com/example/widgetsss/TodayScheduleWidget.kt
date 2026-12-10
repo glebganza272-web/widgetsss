@@ -5,16 +5,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
+import androidx.glance.action.ActionParameters
+import androidx.glance.action.actionParametersOf
 import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import androidx.glance.appwidget.action.ActionCallback
+import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
+import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.glance.background
+import androidx.glance.currentState
 import androidx.glance.layout.*
+import androidx.glance.state.GlanceStateDefinition
+import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
@@ -27,14 +37,27 @@ import java.util.Locale
 
 class TodayScheduleWidget : GlanceAppWidget() {
 
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
+    companion object {
+        val PAGE_OFFSET_KEY = intPreferencesKey("page_offset")
+        val DELTA_PARAM = ActionParameters.Key<Int>("delta")
+    }
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
+        // Планируем следующее точное обновление по таймеру
+        WidgetScheduler.scheduleNextUpdate(context)
+
         val today = LocalDate.now()
         val now = LocalTime.now()
         val items = ScheduleRepository.getItemsForDate(context, today)
         val theme = ScheduleRepository.getWidgetTheme(context)
-        val state = calculateScheduleState(items, now)
 
         provideContent {
+            val prefs = currentState<Preferences>()
+            val offset = prefs[PAGE_OFFSET_KEY] ?: 0
+            val state = calculateScheduleState(items, now, offset)
+
             GlassScheduleWidgetContent(
                 date = today,
                 now = now,
@@ -53,7 +76,10 @@ class TodayScheduleWidget : GlanceAppWidget() {
         val rightNowTitle: String,
         val rightNowSub: String,
         val nextTitle: String,
-        val nextTime: String
+        val nextTime: String,
+        val pageIndicator: String,
+        val hasMultipleItems: Boolean,
+        val isManualBrowse: Boolean
     )
 
     private fun parseTimeSafe(timeStr: String): LocalTime? {
@@ -65,7 +91,11 @@ class TodayScheduleWidget : GlanceAppWidget() {
         }
     }
 
-    private fun calculateScheduleState(items: List<ScheduleItem>, now: LocalTime): WidgetScheduleState {
+    private fun calculateScheduleState(
+        items: List<ScheduleItem>,
+        now: LocalTime,
+        offset: Int
+    ): WidgetScheduleState {
         if (items.isEmpty()) {
             return WidgetScheduleState(
                 mainHeader = "РАСПИСАНИЕ",
@@ -76,7 +106,10 @@ class TodayScheduleWidget : GlanceAppWidget() {
                 rightNowTitle = "Свободное время",
                 rightNowSub = "Весь день",
                 nextTitle = "Нет задач",
-                nextTime = ""
+                nextTime = "",
+                pageIndicator = "",
+                hasMultipleItems = false,
+                isManualBrowse = false
             )
         }
 
@@ -86,62 +119,80 @@ class TodayScheduleWidget : GlanceAppWidget() {
             if (start != null && end != null) Triple(item, start, end) else null
         }.sortedBy { it.second }
 
-        val currentIndex = parsed.indexOfFirst { (_, start, end) ->
-            !now.isBefore(start) && now.isBefore(end)
-        }
-
-        if (currentIndex != -1) {
-            val (current, _, end) = parsed[currentIndex]
-            val minsLeft = Duration.between(now, end).toMinutes().coerceAtLeast(1)
-            val afterCurrent = parsed.getOrNull(currentIndex + 1)?.first
-
+        if (parsed.isEmpty()) {
+            val first = items.first()
             return WidgetScheduleState(
-                mainHeader = "СЕЙЧАС ИДЁТ",
-                mainTitle = current.title,
-                mainSubtitle = if (current.isRecurring) "По расписанию недели" else "Разовая задача",
-                mainTimeRange = "${current.startTime} — ${current.endTime}",
-                countdownText = "осталось $minsLeft мин",
-                rightNowTitle = current.title,
-                rightNowSub = "до ${current.endTime}",
-                nextTitle = afterCurrent?.title ?: "Свободно",
-                nextTime = afterCurrent?.let { "${it.startTime} — ${it.endTime}" } ?: "Больше дел нет"
+                mainHeader = "ЗАДАЧА",
+                mainTitle = first.title,
+                mainSubtitle = "На сегодня",
+                mainTimeRange = "${first.startTime} — ${first.endTime}",
+                countdownText = "",
+                rightNowTitle = first.title,
+                rightNowSub = "",
+                nextTitle = "Конец дня",
+                nextTime = "",
+                pageIndicator = "1/${items.size}",
+                hasMultipleItems = items.size > 1,
+                isManualBrowse = false
             )
         }
 
-        val nextIndex = parsed.indexOfFirst { (_, start, _) -> now.isBefore(start) }
-        if (nextIndex != -1) {
-            val (next, start, _) = parsed[nextIndex]
-            val minsToStart = Duration.between(now, start).toMinutes()
-            val countdown = when {
-                minsToStart < 60 -> "через $minsToStart мин"
-                else -> "через ${minsToStart / 60} ч ${minsToStart % 60} мин"
+        // Определяем базовый индекс (что идет сейчас или что будет следующим)
+        val currentIdx = parsed.indexOfFirst { (_, start, end) -> !now.isBefore(start) && now.isBefore(end) }
+        val nextIdx = parsed.indexOfFirst { (_, start, _) -> now.isBefore(start) }
+
+        val baseIndex = when {
+            currentIdx != -1 -> currentIdx
+            nextIdx != -1 -> nextIdx
+            else -> parsed.lastIndex
+        }
+
+        // Применяем смещение от кнопок листания (‹ / ›) по кругу
+        val size = parsed.size
+        val targetIndex = ((baseIndex + offset) % size + size) % size
+        val isManual = (offset % size) != 0
+
+        val (targetItem, targetStart, targetEnd) = parsed[targetIndex]
+        val afterTarget = parsed.getOrNull(targetIndex + 1)?.first
+
+        // Статус выбранной карточки относительно текущего времени
+        val (headerLabel, countdownLabel) = when {
+            !now.isBefore(targetStart) && now.isBefore(targetEnd) -> {
+                val minsLeft = Duration.between(now, targetEnd).toMinutes().coerceAtLeast(1)
+                "СЕЙЧАС ИДЁТ" to "осталось $minsLeft мин"
             }
-            val afterNext = parsed.getOrNull(nextIndex + 1)?.first
-
-            return WidgetScheduleState(
-                mainHeader = "СЛЕДУЮЩЕЕ",
-                mainTitle = next.title,
-                mainSubtitle = if (next.isRecurring) "По расписанию недели" else "Разовая задача",
-                mainTimeRange = "${next.startTime} — ${next.endTime}",
-                countdownText = countdown,
-                rightNowTitle = "Свободное время",
-                rightNowSub = "Перерыв до ${next.startTime}",
-                nextTitle = afterNext?.title ?: "Конец дня",
-                nextTime = afterNext?.let { "${it.startTime} — ${it.endTime}" } ?: "После ${next.endTime}"
-            )
+            now.isBefore(targetStart) -> {
+                val minsToStart = Duration.between(now, targetStart).toMinutes()
+                val timeStr = if (minsToStart < 60) "через $minsToStart мин"
+                else "через ${minsToStart / 60} ч ${minsToStart % 60} мин"
+                (if (isManual) "ПЛАН #${targetIndex + 1}" else "СЛЕДУЮЩЕЕ") to timeStr
+            }
+            else -> {
+                "ЗАВЕРШЕНО" to "прошло"
+            }
         }
 
-        val last = parsed.last().first
+        // Правая колонка всегда показывает реальное "СЕЙЧАС" и следующее за выбранным событие
+        val realNowTitle = if (currentIdx != -1) parsed[currentIdx].first.title else "Свободное время"
+        val realNowSub = when {
+            currentIdx != -1 -> "до ${parsed[currentIdx].first.endTime}"
+            nextIdx != -1 -> "до ${parsed[nextIdx].first.startTime}"
+            else -> "Дела завершены"
+        }
+
         return WidgetScheduleState(
-            mainHeader = "ИТОГИ ДНЯ",
-            mainTitle = "Всё выполнено",
-            mainSubtitle = "Последнее: ${last.title}",
-            mainTimeRange = "Завершено",
-            countdownText = "до завтра",
-            rightNowTitle = "Свободное время",
-            rightNowSub = "Дела на сегодня всё",
-            nextTitle = "Завтра",
-            nextTime = "Смотреть в приложении"
+            mainHeader = headerLabel,
+            mainTitle = targetItem.title,
+            mainSubtitle = if (targetItem.isRecurring) "По расписанию недели" else "Разовая задача",
+            mainTimeRange = "${targetItem.startTime} — ${targetItem.endTime}",
+            countdownText = countdownLabel,
+            rightNowTitle = realNowTitle,
+            rightNowSub = realNowSub,
+            nextTitle = afterTarget?.title ?: "Конец дня",
+            nextTime = afterTarget?.let { "${it.startTime} — ${it.endTime}" } ?: "Больше дел нет",
+            pageIndicator = "${targetIndex + 1}/$size",
+            hasMultipleItems = size > 1,
+            isManualBrowse = isManual
         )
     }
 
@@ -156,14 +207,14 @@ class TodayScheduleWidget : GlanceAppWidget() {
         val glassMainBg = ColorProvider(Color(theme.mainBgHex))
         val glassSidebarBg = ColorProvider(Color(theme.sidebarBgHex))
         val badgeBg = ColorProvider(Color(0x38FFFFFF))
+        val navBtnBg = ColorProvider(Color(0x2EFFFFFF))
         val textPrimary = ColorProvider(Color(0xFFFFFFFF))
         val textSecondary = ColorProvider(Color(0xD9FFFFFF))
         val textMuted = ColorProvider(Color(0xA6FFFFFF))
         val accentDot = ColorProvider(Color(theme.accentHex))
 
         val dateFormatter = DateTimeFormatter.ofPattern("EE, d MMM", Locale("ru"))
-        val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
-        val headerDate = "${date.format(dateFormatter).replaceFirstChar { it.uppercase() }} • ${now.format(timeFormatter)}"
+        val headerDate = date.format(dateFormatter).replaceFirstChar { it.uppercase() }
 
         Box(
             modifier = GlanceModifier
@@ -171,7 +222,6 @@ class TodayScheduleWidget : GlanceAppWidget() {
                 .background(outerBorderColor)
                 .cornerRadius(26.dp)
                 .padding(1.dp)
-                .clickable(actionStartActivity<MainActivity>())
         ) {
             Row(
                 modifier = GlanceModifier
@@ -181,6 +231,7 @@ class TodayScheduleWidget : GlanceAppWidget() {
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // ЛЕВАЯ КОЛОНКА
                 Column(
                     modifier = GlanceModifier
                         .defaultWeight()
@@ -188,6 +239,7 @@ class TodayScheduleWidget : GlanceAppWidget() {
                         .padding(end = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Верхняя панель: заголовок + кнопки перелистывания событий
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -198,86 +250,160 @@ class TodayScheduleWidget : GlanceAppWidget() {
                                 color = accentDot,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold
+                            ),
+                            modifier = GlanceModifier.clickable(
+                                actionRunCallback<ResetPageAction>()
                             )
                         )
                         Spacer(modifier = GlanceModifier.defaultWeight())
-                        Text(
-                            text = headerDate,
-                            style = TextStyle(
-                                color = textMuted,
-                                fontSize = 10.sp
-                            )
-                        )
-                    }
 
-                    Spacer(modifier = GlanceModifier.height(10.dp))
+                        if (state.hasMultipleItems) {
+                            // Кнопка НАЗАД (‹)
+                            Box(
+                                modifier = GlanceModifier
+                                    .size(22.dp)
+                                    .background(navBtnBg)
+                                    .cornerRadius(11.dp)
+                                    .clickable(
+                                        actionRunCallback<ChangePageAction>(
+                                            actionParametersOf(DELTA_PARAM to -1)
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "‹",
+                                    style = TextStyle(
+                                        color = textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                )
+                            }
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = GlanceModifier
-                                .size(30.dp)
-                                .background(badgeBg)
-                                .cornerRadius(15.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
+                            Spacer(modifier = GlanceModifier.width(4.dp))
+
                             Text(
-                                text = "✦",
-                                style = TextStyle(color = accentDot, fontSize = 14.sp)
-                            )
-                        }
-                        Spacer(modifier = GlanceModifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = state.mainTitle,
+                                text = state.pageIndicator,
                                 style = TextStyle(
-                                    color = textPrimary,
-                                    fontSize = 16.sp,
+                                    color = if (state.isManualBrowse) accentDot else textMuted,
+                                    fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold
                                 ),
-                                maxLines = 1
+                                modifier = GlanceModifier.clickable(
+                                    actionRunCallback<ResetPageAction>()
+                                )
                             )
+
+                            Spacer(modifier = GlanceModifier.width(4.dp))
+
+                            // Кнопка ВПЕРЁД (›)
+                            Box(
+                                modifier = GlanceModifier
+                                    .size(22.dp)
+                                    .background(navBtnBg)
+                                    .cornerRadius(11.dp)
+                                    .clickable(
+                                        actionRunCallback<ChangePageAction>(
+                                            actionParametersOf(DELTA_PARAM to 1)
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "›",
+                                    style = TextStyle(
+                                        color = textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                )
+                            }
+                        } else {
                             Text(
-                                text = state.mainSubtitle,
-                                style = TextStyle(
-                                    color = textMuted,
-                                    fontSize = 10.sp
-                                ),
-                                maxLines = 1
+                                text = headerDate,
+                                style = TextStyle(color = textMuted, fontSize = 10.sp)
                             )
                         }
                     }
 
-                    Spacer(modifier = GlanceModifier.height(10.dp))
+                    Spacer(modifier = GlanceModifier.height(8.dp))
 
-                    Text(
-                        text = state.mainTimeRange,
-                        style = TextStyle(
-                            color = textPrimary,
-                            fontSize = 21.sp,
-                            fontWeight = FontWeight.Bold
-                        ),
-                        maxLines = 1
-                    )
+                    // Контент события (клик открывает приложение)
+                    Column(
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .clickable(actionStartActivity<MainActivity>())
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = GlanceModifier
+                                    .size(28.dp)
+                                    .background(badgeBg)
+                                    .cornerRadius(14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "✦",
+                                    style = TextStyle(color = accentDot, fontSize = 13.sp)
+                                )
+                            }
+                            Spacer(modifier = GlanceModifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = state.mainTitle,
+                                    style = TextStyle(
+                                        color = textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "$headerDate • ${state.mainSubtitle}",
+                                    style = TextStyle(
+                                        color = textMuted,
+                                        fontSize = 10.sp
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
+                        }
 
-                    Spacer(modifier = GlanceModifier.height(2.dp))
+                        Spacer(modifier = GlanceModifier.height(8.dp))
 
-                    Text(
-                        text = state.countdownText,
-                        style = TextStyle(
-                            color = textSecondary,
-                            fontSize = 12.sp
-                        ),
-                        maxLines = 1
-                    )
+                        Text(
+                            text = state.mainTimeRange,
+                            style = TextStyle(
+                                color = textPrimary,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            maxLines = 1
+                        )
+
+                        Spacer(modifier = GlanceModifier.height(2.dp))
+
+                        Text(
+                            text = state.countdownText,
+                            style = TextStyle(
+                                color = textSecondary,
+                                fontSize = 12.sp
+                            ),
+                            maxLines = 1
+                        )
+                    }
                 }
 
+                // ПРАВАЯ КОЛОНКА (Сайдбар)
                 Column(
                     modifier = GlanceModifier
-                        .width(126.dp)
+                        .width(122.dp)
                         .fillMaxHeight()
                         .background(glassSidebarBg)
                         .cornerRadius(18.dp)
-                        .padding(10.dp),
+                        .padding(10.dp)
+                        .clickable(actionStartActivity<MainActivity>()),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -316,7 +442,7 @@ class TodayScheduleWidget : GlanceAppWidget() {
                         maxLines = 1
                     )
 
-                    Spacer(modifier = GlanceModifier.height(10.dp))
+                    Spacer(modifier = GlanceModifier.height(8.dp))
 
                     Box(
                         modifier = GlanceModifier
@@ -325,7 +451,7 @@ class TodayScheduleWidget : GlanceAppWidget() {
                             .background(ColorProvider(Color(0x33FFFFFF)))
                     ) {}
 
-                    Spacer(modifier = GlanceModifier.height(10.dp))
+                    Spacer(modifier = GlanceModifier.height(8.dp))
 
                     Text(
                         text = "ДАЛЬШЕ",
@@ -361,6 +487,39 @@ class TodayScheduleWidget : GlanceAppWidget() {
     }
 }
 
+class ChangePageAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        val delta = parameters[TodayScheduleWidget.DELTA_PARAM] ?: 1
+        updateAppWidgetState(context, glanceId) { prefs ->
+            val current = prefs[TodayScheduleWidget.PAGE_OFFSET_KEY] ?: 0
+            prefs[TodayScheduleWidget.PAGE_OFFSET_KEY] = current + delta
+        }
+        TodayScheduleWidget().update(context, glanceId)
+    }
+}
+
+class ResetPageAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        updateAppWidgetState(context, glanceId) { prefs ->
+            prefs[TodayScheduleWidget.PAGE_OFFSET_KEY] = 0
+        }
+        TodayScheduleWidget().update(context, glanceId)
+    }
+}
+
 class TodayScheduleWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = TodayScheduleWidget()
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        WidgetScheduler.scheduleNextUpdate(context)
+    }
 }

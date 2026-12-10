@@ -11,10 +11,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.widgetsss"
-        minSdk = 24
-        targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 2        // Было 1, обязательно увеличить на +1
+        versionName = "1.1"    // Было "1.0", задай новый номер для пользователей
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

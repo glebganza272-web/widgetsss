@@ -65,6 +65,10 @@ fun ScheduleAppScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    LaunchedEffect(Unit) {
+        WidgetScheduler.scheduleNextUpdate(context)
+    }
+
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var allItems by remember { mutableStateOf(ScheduleRepository.getAllItems(context)) }
     var selectedTheme by remember { mutableStateOf(ScheduleRepository.getWidgetTheme(context)) }
@@ -84,6 +88,7 @@ fun ScheduleAppScreen() {
     fun updateStorageAndWidget(newList: List<ScheduleItem>) {
         allItems = newList
         ScheduleRepository.saveItems(context, newList)
+        WidgetScheduler.scheduleNextUpdate(context)
         scope.launch {
             TodayScheduleWidget().updateAll(context)
         }
@@ -247,7 +252,6 @@ fun WidgetThemePickerContent(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // Живое превью виджета прямо в шторке настроек
         Box(
             modifier = Modifier
                 .fillMaxWidth()
